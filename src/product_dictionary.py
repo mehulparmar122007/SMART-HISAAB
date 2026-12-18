@@ -97,6 +97,15 @@ def register_product(product_name):
     return product_name, True
 
 
+def sync_products(product_names):
+    """
+    Ensure a list of persisted product names are present in PRODUCTS.
+    """
+
+    for name in product_names:
+        register_product(name)
+
+
 # ==========================================
 # 5. CLASSIFY PRODUCT MATCH
 # ==========================================

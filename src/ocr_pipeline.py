@@ -1,4 +1,5 @@
 
+from datetime import date, datetime
 import easyocr
 from pathlib import Path
 import math
@@ -12,26 +13,49 @@ except ImportError:
 
 try:
     from src.product_dictionary import (
-    classify_product_match,
-    register_product
-)
+        classify_product_match,
+        register_product,
+        sync_products
+    )
 except ImportError:
     from product_dictionary import (
-    classify_product_match,
-    register_product
-)
+        classify_product_match,
+        register_product,
+        sync_products
+    )
 
 try:
     from src.business_rules import (
         validate_product_business_rule,
         normalize_unit,
-        get_canonical_product_name
+        get_canonical_product_name,
+        register_product_rule
     )
 except ImportError:
     from business_rules import (
         validate_product_business_rule,
         normalize_unit,
-        get_canonical_product_name
+        get_canonical_product_name,
+        register_product_rule
+    )
+
+try:
+    from src.database import (
+        init_db,
+        add_or_get_product,
+        get_all_product_rules,
+        find_duplicate_source_image,
+        save_bill_transactions,
+        fetch_transactions_df
+    )
+except ImportError:
+    from database import (
+        init_db,
+        add_or_get_product,
+        get_all_product_rules,
+        find_duplicate_source_image,
+        save_bill_transactions,
+        fetch_transactions_df
     )
 
 
@@ -168,6 +192,138 @@ def detect_column_boundaries(rows):
     )
 
 
+def parse_bill_date(raw_text):
+    """
+    Extract and validate a date string into ISO 'YYYY-MM-DD' format, or return None.
+    """
+
+    if not raw_text:
+        return None
+
+    text = " ".join(str(raw_text).split())
+    candidates = re.findall(
+        r"\b(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})\b",
+        text,
+    )
+    if not candidates:
+        candidates = [text]
+
+    formats = (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%d.%m.%Y",
+        "%d/%m/%y",
+        "%d-%m-%y",
+        "%d.%m.%y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d %b %y",
+        "%d %B %y",
+    )
+
+    for candidate in candidates:
+        for fmt in formats:
+            try:
+                return datetime.strptime(candidate, fmt).date().isoformat()
+            except ValueError:
+                continue
+
+    return None
+
+
+def _extract_bill_number_from_text(text):
+    """
+    Extract invoice/bill number from an OCR text line if present.
+    """
+
+    if not text:
+        return None
+
+    pattern = re.search(
+        r"(?i)\b(?:bill|invoice|inv|receipt)\s*(?:no\.?|number|#|:)\s*[:.#-]?\s*([A-Za-z0-9][A-Za-z0-9/-]*)",
+        text,
+    )
+    if pattern:
+        return pattern.group(1).strip()
+
+    return None
+
+
+def extract_bill_metadata(rows):
+    """
+    Scan OCR rows for bill_number and bill_date.
+    """
+
+    bill_number = None
+    bill_date = None
+
+    for row in rows:
+        line_text = " ".join(text for _, text, _ in row.get("words", []))
+        if bill_number is None:
+            bill_number = _extract_bill_number_from_text(line_text)
+        if bill_date is None:
+            bill_date = parse_bill_date(line_text)
+        if bill_number and bill_date:
+            break
+
+    return {
+        "bill_number": bill_number,
+        "bill_date": bill_date,
+    }
+
+
+def prompt_bill_metadata(metadata):
+    """
+    Prompt in CLI for missing bill_date or bill_number without overwriting detected values.
+    """
+
+    bill_number = metadata.get("bill_number")
+    bill_date = metadata.get("bill_date")
+
+    print("\nDetected Bill Metadata:")
+    print(f"Bill Number: {bill_number or 'Not detected'}")
+    print(f"Bill Date: {bill_date or 'Not detected'}")
+
+    if bill_date is None:
+        today_str = date.today().isoformat()
+        entered_date = input(
+            f"Enter bill date (YYYY-MM-DD or DD/MM/YYYY, Enter for {today_str}): "
+        ).strip()
+        bill_date = parse_bill_date(entered_date) if entered_date else today_str
+        if bill_date is None:
+            print(f"Invalid date format. Using {today_str}.")
+            bill_date = today_str
+
+    if bill_number is None:
+        entered_number = input(
+            "Enter bill number (Enter to leave blank): "
+        ).strip()
+        bill_number = entered_number if entered_number else None
+
+    return {
+        "bill_number": bill_number,
+        "bill_date": bill_date,
+    }
+
+
+def load_persisted_products(db_path=None):
+    """
+    Load saved products, allowed units, and categories from SQLite into memory.
+    """
+
+    persisted = get_all_product_rules(db_path=db_path)
+    sync_products(persisted.keys())
+    for product_name, details in persisted.items():
+        register_product_rule(
+            product_name,
+            details["allowed_units"],
+            category=details.get("category", "General"),
+        )
+    return persisted
+
+
 # ==========================================
 # 5. EXTRACT TRANSACTIONS
 # ==========================================
@@ -278,7 +434,7 @@ def match_products(transactions):
 # 7. CONFIRM SUGGESTED PRODUCTS
 # ==========================================
 
-def confirm_product_matches(transactions):
+def confirm_product_matches(transactions, db_path=None):
 
     for transaction in transactions:
 
@@ -329,9 +485,9 @@ def confirm_product_matches(transactions):
 
             if choice == "y":
 
-                new_product = input(
-                    "Enter the correct product name: "
-                ).strip()
+                new_product = " ".join(
+                    input("Enter the correct product name: ").split()
+                )
 
                 if new_product:
 
@@ -341,17 +497,34 @@ def confirm_product_matches(transactions):
 
                     if confirm == "y":
 
+                        units_raw = input(
+                            "Enter allowed units comma-separated "
+                            "(e.g. kg,g or piece,packet) [Enter for kg,g]: "
+                        ).strip()
+                        allowed_units = [
+                            normalize_unit(u)
+                            for u in units_raw.split(",")
+                            if normalize_unit(u)
+                        ] or ["kg", "g"]
+
                         registered_product, added = register_product(
                             new_product
                         )
-
-                        transaction["Product_Confirmed"] = registered_product
-                        transaction["Product_Approval_Status"] = (
-                            "Manually Approved - Pending Permanent Save"
+                        register_product_rule(registered_product, allowed_units)
+                        persisted_name, db_added = add_or_get_product(
+                            registered_product,
+                            allowed_units,
+                            db_path=db_path,
                         )
 
-                        if added:
-                            print("New product added to session catalogue.")
+                        transaction["Product_Confirmed"] = persisted_name
+                        transaction["Product_Approval_Status"] = "Manually Approved"
+
+                        if added or db_added:
+                            print(
+                                f"New product '{persisted_name}' saved permanently "
+                                f"(allowed units: {', '.join(allowed_units)})."
+                            )
 
                         else:
                             print("Product already exists in catalogue.")
@@ -841,11 +1014,27 @@ if __name__ == "__main__":
         / "sample_bill.png"
     )
 
+    # Initialize SQLite and load any previously registered products
+    init_db()
+    load_persisted_products()
+
+    # Early duplicate image check before running OCR & interactive prompts
+    existing_bill = find_duplicate_source_image(image_path)
+    if existing_bill:
+        print(
+            f"\nDuplicate image detected! Already saved as Bill ID {existing_bill['bill_id']} "
+            f"(Bill No: {existing_bill['bill_number']}, Date: {existing_bill['bill_date']})."
+        )
+        raise SystemExit(0)
+
     # OCR extraction
     result = extract_text(image_path)
 
     # Group text into rows
     rows = group_text_by_rows(result)
+
+    # Extract bill number & bill date
+    bill_metadata = prompt_bill_metadata(extract_bill_metadata(rows))
 
     # Detect columns
     boundaries = detect_column_boundaries(rows)
@@ -899,6 +1088,38 @@ if __name__ == "__main__":
     print("\nFinal Transaction Data:")
 
     print(df.to_string(index=False))
+
+    # Save ready transactions to SQLite
+    storage_summary = save_bill_transactions(
+        transactions,
+        source_image=image_path.name,
+        bill_date=bill_metadata["bill_date"],
+        bill_number=bill_metadata["bill_number"],
+        source_path=image_path,
+        data_source="ocr",
+    )
+
+    print("\nSQLite Storage Summary:")
+    if storage_summary["is_duplicate"]:
+        print(
+            f"Duplicate bill blocked! Existing Bill ID: {storage_summary['bill_id']} "
+            f"| Reason: {storage_summary['duplicate_reason']}"
+        )
+    else:
+        print(
+            f"Bill ID: {storage_summary['bill_id']} | "
+            f"Bill No: {storage_summary['bill_number']} | "
+            f"Date: {storage_summary['bill_date']} | "
+            f"Saved: {storage_summary['saved_count']} | "
+            f"Skipped: {storage_summary['skipped_count']}"
+        )
+
+    if storage_summary["skipped_reasons"]:
+        print("Skipped details:", storage_summary["skipped_reasons"])
+
+    stored_df = fetch_transactions_df()
+    print("\nStored Transactions in SQLite:")
+    print(stored_df.to_string(index=False))
 
 
 

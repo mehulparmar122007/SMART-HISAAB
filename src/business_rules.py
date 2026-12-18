@@ -3,35 +3,54 @@
 
 PRODUCT_BUSINESS_RULES = {
     "Rice": {
-        "allowed_units": ["kg", "g"]
+        "allowed_units": ["kg", "g"],
+        "category": "Grains & Pulses"
     },
     "Wheat": {
-        "allowed_units": ["kg", "g"]
+        "allowed_units": ["kg", "g"],
+        "category": "Grains & Pulses"
     },
     "Sugar": {
-        "allowed_units": ["kg", "g"]
+        "allowed_units": ["kg", "g"],
+        "category": "Grocery Essentials"
     },
     "Milk": {
-        "allowed_units": ["litre", "ml"]
+        "allowed_units": ["litre", "ml"],
+        "category": "Dairy"
     },
     "Oil": {
-        "allowed_units": ["litre", "ml"]
+        "allowed_units": ["litre", "ml"],
+        "category": "Cooking Oil"
     },
     "Salt": {
-        "allowed_units": ["kg", "g"]
+        "allowed_units": ["kg", "g"],
+        "category": "Grocery Essentials"
     },
     "Tea": {
-        "allowed_units": ["kg", "g"]
+        "allowed_units": ["kg", "g"],
+        "category": "Beverages"
     },
     "Dal": {
-        "allowed_units": ["kg", "g"]
+        "allowed_units": ["kg", "g"],
+        "category": "Grains & Pulses"
     },
     "Biscuits": {
-        "allowed_units": ["piece", "packet"]
+        "allowed_units": ["piece", "packet"],
+        "category": "Snacks"
     },
     "Soap": {
-        "allowed_units": ["piece", "packet"]
+        "allowed_units": ["piece", "packet"],
+        "category": "Personal Care"
     }
+}
+
+BASE_UNIT_CONVERSIONS = {
+    "kg": ("kg", 1.0),
+    "g": ("kg", 0.001),
+    "litre": ("litre", 1.0),
+    "ml": ("litre", 0.001),
+    "piece": ("piece", 1.0),
+    "packet": ("packet", 1.0),
 }
 
 
@@ -110,6 +129,67 @@ def get_canonical_product_name(product_name):
             return existing_product
 
     return None
+
+
+def convert_to_base_unit(quantity, unit):
+    """
+    Convert quantity + unit into canonical base quantity and base unit
+    (e.g., 500 g -> (0.5, 'kg'), 250 ml -> (0.25, 'litre')).
+    """
+
+    norm_unit = normalize_unit(unit)
+    if quantity is None or norm_unit is None:
+        return None, norm_unit
+
+    qty = float(quantity)
+    base_unit, factor = BASE_UNIT_CONVERSIONS.get(norm_unit, (norm_unit, 1.0))
+    return round(qty * factor, 6), base_unit
+
+
+def get_product_category(product_name):
+    """
+    Return the product category from PRODUCT_BUSINESS_RULES, or 'General'.
+    """
+
+    canonical = get_canonical_product_name(product_name)
+    if canonical is None:
+        return "General"
+
+    return PRODUCT_BUSINESS_RULES[canonical].get("category", "General")
+
+
+def register_product_rule(product_name, allowed_units, category="General"):
+    """
+    Register a product, its allowed units, and category into PRODUCT_BUSINESS_RULES.
+    Returns (canonical_product_name, added_bool).
+    """
+
+    if not isinstance(product_name, str):
+        return None, False
+
+    cleaned_name = " ".join(product_name.split())
+    if not cleaned_name:
+        return None, False
+
+    normalized_units = []
+    for unit in allowed_units or []:
+        norm = normalize_unit(unit)
+        if norm and norm not in normalized_units:
+            normalized_units.append(norm)
+
+    if not normalized_units:
+        return None, False
+
+    existing = get_canonical_product_name(cleaned_name)
+    if existing is not None:
+        return existing, False
+
+    cleaned_category = " ".join(str(category or "General").split()) or "General"
+    PRODUCT_BUSINESS_RULES[cleaned_name] = {
+        "allowed_units": normalized_units,
+        "category": cleaned_category,
+    }
+    return cleaned_name, True
 
 
 def check_product_exists(product_name):

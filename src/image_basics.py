@@ -11,6 +11,7 @@ image = cv2.imread(str(image_path))
 # Check whether image was loaded
 if image is None:
     print("Image not found!")
+    
 else:
     print("Image loaded successfully")
 
